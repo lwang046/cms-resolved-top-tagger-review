@@ -1,0 +1,12 @@
+.work/
+.venv/
+__pycache__/
+*.py[cod]
+*.pt
+*.pth
+*.root
+*.jsonl
+*.log
+outputs/
+data/
+checkpoints/
