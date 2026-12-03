@@ -891,14 +891,38 @@ def assignment_scores(model, event):
     return dict(zip(assignments, logits.tolist()))
 
 
+def decoded_validation_recovery(model, events, tau):
+    """Track exact recovery on channel-labelled validation events at a fixed cut."""
+    passed, totals = Counter(), Counter()
+    for event in events:
+        channel = event.get("channel")
+        if channel not in CHANNEL_TAGS:
+            continue
+        required = CHANNEL_TAGS[channel]
+        truth = {(b, *sorted((j, k))) for b, j, k in event["tops"]}
+        if len(truth) < required:
+            continue
+        totals[channel] += 1
+        scores = assignment_scores(model, event)
+        chosen = decode(scores.keys(), scores.values(), tau, max_tags=CHANNEL_CAPS[channel])
+        passed[channel] += len(truth.intersection(chosen)) >= required
+    return {ch: dict(passed=passed[ch], total=totals[ch],
+                     rate=passed[ch] / totals[ch] if totals[ch] else None) for ch in CHANNEL_TAGS}
+
+
 @app.command()
 def train(events: Path, checkpoint: Path, epochs: int = typer.Option(5, min=1),
           direct: bool = False, aux: float = typer.Option(.1, min=0),
           seed: int = 42, batch: int = typer.Option(8, min=1),
-          architecture: Annotated[str, typer.Option(help="legacy, candidate, or residual.")] = "legacy"):
+          architecture: Annotated[str, typer.Option(help="legacy, candidate, or residual.")] = "legacy",
+          decoded_validation_tau: Annotated[float | None, typer.Option(
+              help="Log decoded validation recovery every epoch at this fixed penalty."
+          )] = None):
     """Train a resolved tagger. Physics architectures select at a 2% validation candidate fake rate."""
     if checkpoint.exists():
         raise FileExistsError(checkpoint)
+    if decoded_validation_tau is not None and not math.isfinite(decoded_validation_tau):
+        raise ValueError("Decoded validation penalty must be finite")
     torch.manual_seed(seed)
     rng = random.Random(seed)
     if architecture not in ("legacy", *PHYSICS_ARCHITECTURES):
@@ -954,6 +978,8 @@ def train(events: Path, checkpoint: Path, epochs: int = typer.Option(5, min=1),
             losses = [event_losses(model, ev, effective_aux, validation_scores) for ev in splits["validation"]]
             val_top, val_pair = map(float, torch.stack([torch.stack(loss) for loss in losses]).mean(0))
             val_total = val_top + effective_aux * val_pair
+            decoded = (decoded_validation_recovery(model, splits["validation"], decoded_validation_tau)
+                       if decoded_validation_tau is not None else None)
         operating_point = None
         if validation_scores is not None:
             positive, negative = (np.concatenate(items) for items in zip(*validation_scores, strict=True))
@@ -961,8 +987,7 @@ def train(events: Path, checkpoint: Path, epochs: int = typer.Option(5, min=1),
                 raise ValueError("Physics training needs both confirmed tops and valid fake candidates in validation")
             if not np.isfinite(positive).all() or not np.isfinite(negative).all():
                 raise ValueError("Validation produced nonfinite scores")
-            cut_index = len(negative) - 1 - math.floor(LOW_FAKE_RATE * len(negative))
-            tau = float(np.partition(negative, cut_index)[cut_index])
+            tau = select_background_cut(negative.tolist(), len(negative), LOW_FAKE_RATE)
             operating_point = dict(
                 tau=tau, signal_efficiency=float(np.mean(positive > tau)),
                 fake_rate=float(np.mean(negative > tau)),
@@ -971,6 +996,8 @@ def train(events: Path, checkpoint: Path, epochs: int = typer.Option(5, min=1),
         rank = (-operating_point["signal_efficiency"], val_top) if operating_point else (0., val_top)
         print(f"Epoch {epoch+1}, val_top {val_top:.5f}, val_pair {val_pair:.5f}, val_total {val_total:.5f}",
               "" if operating_point is None else f"val_at_2pct {operating_point}", flush=True)
+        if decoded is not None:
+            print(f"Epoch {epoch+1}, decoded_validation_tau {decoded_validation_tau} {decoded}", flush=True)
         if rank < best:
             best_checkpoint = dict(
                 state={name: value.detach().clone() for name, value in model.state_dict().items()},
@@ -981,6 +1008,8 @@ def train(events: Path, checkpoint: Path, epochs: int = typer.Option(5, min=1),
                 param_count=sum(p.numel() for p in model.parameters()),
                 validation_operating_point=operating_point,
             )
+            if decoded is not None:
+                best_checkpoint.update(decoded_validation_tau=decoded_validation_tau, decoded_validation=decoded)
             best = rank
     if best_checkpoint is None or not math.isfinite(best[1]):
         raise ValueError("No finite validation loss")
@@ -1208,6 +1237,35 @@ def evaluate_split(model, flavors, paths, split, thresholds, required, max_tags=
     return outcomes, counts
 
 
+def select_background_cut(crossovers, n_events, target):
+    """Return the loosest score cut permitted by a strict score > cut rule."""
+    if not 0 <= target <= 1 or n_events < len(crossovers):
+        raise ValueError("Invalid background target or calibration denominator")
+    if not crossovers:
+        return None
+    allowed = math.floor(target * n_events)
+    # Use the same floating comparison as the reported fraction.
+    if allowed < n_events and (allowed + 1) / n_events <= target:
+        allowed += 1
+    elif allowed and allowed / n_events > target:
+        allowed -= 1
+    if allowed < len(crossovers):
+        return sorted(crossovers, reverse=True)[allowed]
+    return math.nextafter(min(crossovers), -math.inf)
+
+
+def tag_transition(packings, required):
+    """Find the first floating cut at which a smaller tag count wins."""
+    if required not in packings:
+        return None
+    crossing = max(
+        min((total - packings[fail][0]) / (count - fail) for fail in range(required))
+        for count, (total, _) in packings.items() if count >= required
+    )
+    threshold = float(crossing)
+    return math.nextafter(threshold, math.inf) if threshold < crossing else threshold
+
+
 def calibrate_tau(cached, target, required, max_tags=None):
     """Calibrate from background tag-count crossover points for the standard channel caps."""
     background = cached["background"]
@@ -1216,33 +1274,18 @@ def calibrate_tau(cached, target, required, max_tags=None):
     if not bounds or (max_tags is not None and max_tags < required):
         return lo
 
-    def select_cut(crossovers):
-        allowed = min(len(background), math.floor(target * len(background)))
-        if allowed < len(background) and (allowed + 1) / len(background) <= target:
-            allowed += 1
-        if allowed < len(crossovers):
-            return sorted(crossovers, reverse=True)[allowed]
-        return math.nextafter(min(crossovers), -math.inf) if crossovers else lo
-
     if required == 1:
         # A single candidate above tau is sufficient. Equal logits pass or fail together.
-        return select_cut([max(scores.values()) for scores, _, _, _ in background if scores])
+        return select_background_cut([max(scores.values()) for scores, _, _, _ in background if scores],
+                                     len(background), target)
     if max_tags is not None and max_tags <= 3:
         crossovers = []
         for scores, _, _, _ in background:
             packings = capped_packings(unique_candidates(scores.keys(), scores.values()), max_tags)
-            if required not in packings:
-                continue
-            # A passing count must beat every smaller, failing count under sum(score) - count*tau.
-            crossover = max(
-                min((total - packings[fail][0]) / (count - fail) for fail in range(required))
-                for count, (total, _) in packings.items() if count >= required
-            )
-            threshold = float(crossover)
-            if threshold < crossover:
-                threshold = math.nextafter(threshold, math.inf)
-            crossovers.append(threshold)
-        return select_cut(crossovers)
+            if (threshold := tag_transition(packings, required)) is not None:
+                crossovers.append(threshold)
+        cut = select_background_cut(crossovers, len(background), target)
+        return lo if cut is None else cut
     hi = max(max(scores.values()) for scores, _, _, _ in background if scores)
     # For any feasible size-r packing, S_r >= r*minimum and S_f <= f*maximum for f<r.
     minimum = min(bounds)

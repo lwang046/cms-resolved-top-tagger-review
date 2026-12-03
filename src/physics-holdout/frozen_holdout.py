@@ -14,7 +14,7 @@ import uproot
 
 from census import region
 from compare import canonical, load_models, mass_scores, tag_transition
-from event_features import b_terms, mass_flavor_scores
+from event_features import b_terms, mass_flavor_scores, verify_tuning_independence
 import resolved_top as rt
 
 
@@ -85,18 +85,13 @@ def packs_for_event(event, cap, config, predictors):
 
 
 def choose_tau(transitions, n_events, target):
-    if not transitions:
+    tau = rt.select_background_cut(transitions, n_events, target)
+    if tau is None:
         raise ValueError("No feasible calibration events")
-    thresholds = sorted(transitions, reverse=True)
-    allowed = math.floor(n_events * target)
-    if allowed < len(thresholds):
-        tau = thresholds[allowed]
-    else:
-        tau = math.nextafter(thresholds[-1], -math.inf)
-    observed = sum(threshold > tau for threshold in thresholds)
+    observed = sum(threshold > tau for threshold in transitions)
     if observed / n_events > target:
         raise ValueError("Frozen calibration exceeds its declared target")
-    return dict(tau=tau, passed=observed, total=n_events, feasible=len(thresholds), rate=observed / n_events)
+    return dict(tau=tau, passed=observed, total=n_events, feasible=len(transitions), rate=observed / n_events)
 
 
 def completed_selection(source, counters, census_rows, channels):
@@ -171,6 +166,7 @@ def region_report(rows, required, signal):
 
 def run(work):
     config = json.loads((work / "manifest.json").read_text())
+    verify_tuning_independence(config)
     census_rows = {row["source"]["source"]: row for row in rt.records(work / "census.jsonl")}
     if any(census_rows[source["source"]]["source"] != source for source in config["sources"]):
         raise ValueError("Census did not use the frozen file manifest")

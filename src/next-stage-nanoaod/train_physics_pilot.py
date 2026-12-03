@@ -72,7 +72,8 @@ def main(config, work):
     for architecture in config["architectures"]:
         path = work / f"{architecture}.pt"
         rt.train(training_file, path, epochs=config["epochs"], direct=False, aux=0.,
-                 seed=config["seed"], batch=16, architecture=architecture)
+                 seed=config["seed"], batch=16, architecture=architecture,
+                 decoded_validation_tau=config.get("decoded_validation_tau"))
         saved = torch.load(path, map_location="cpu", weights_only=True)
         trained[architecture] = {name: saved[name] for name in (
             "architecture", "epoch", "validation_operating_point", "train_input_sha256", "split_counts",

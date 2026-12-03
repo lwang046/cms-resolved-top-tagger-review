@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 from time import perf_counter
+from urllib.parse import urlsplit
 
 import numpy as np
 import torch
@@ -13,6 +14,7 @@ from compare import canonical, load_models, mass_scores, tag_transition
 import resolved_top as rt
 
 COEFFICIENTS = (0., .25, .5, 1., 2., 4., 8.)
+TUNING_SPLIT_VERSION = "resolved-top-mass-flavor-v1"
 
 
 def b_terms(event):
@@ -30,7 +32,46 @@ def leading(scores):
 
 def tuning_fold(event):
     key = json.dumps(event["key"], separators=(",", ":")).encode()
-    return "tune" if sha256(b"resolved-top-mass-flavor-v1\0" + key).digest()[0] < 128 else "check"
+    salt = TUNING_SPLIT_VERSION.encode() + b"\0"
+    return "tune" if sha256(salt + key).digest()[0] < 128 else "check"
+
+
+def source_identity(source):
+    """Use the official LFN across redirectors. Local copies can declare their original LFN."""
+    raw = source.get("source")
+    lfn = source.get("lfn")
+    if lfn is not None and not lfn.startswith("/store/"):
+        raise ValueError(f"Invalid CMS logical file name {lfn!r}")
+    path = urlsplit(raw).path if raw else ""
+    if (pos := path.find("/store/")) >= 0:
+        if lfn and lfn != path[pos:]:
+            raise ValueError("Logical file name disagrees with the NanoAOD source")
+        return path[pos:]
+    if lfn:
+        return lfn
+    if not raw:
+        raise ValueError("Baseline provenance requires the original NanoAOD source or logical file name")
+    if urlsplit(raw).scheme:
+        return raw
+    return str(Path(raw).resolve())
+
+
+def tuning_receipt(sources, strength):
+    return dict(coefficient=strength, split_version=TUNING_SPLIT_VERSION,
+                sources=[dict(source=source_identity(s), prepared_sha256=rt.file_sha256(Path(s["path"])))
+                         for s in sources if s["process"] == "fourtop"])
+
+
+def verify_tuning_independence(config):
+    receipt = config.get("mass_flavor_tuning")
+    if not receipt or not receipt.get("sources") or receipt.get("split_version") != TUNING_SPLIT_VERSION:
+        raise ValueError("Frozen holdout requires a mass_flavor_tuning receipt from the development inputs")
+    if receipt.get("coefficient") != config["mass_flavor_coefficient"]:
+        raise ValueError("Mass-plus-flavor coefficient differs from its tuning receipt")
+    tuned_files = {source_identity(s) for s in receipt["sources"]}
+    overlap = tuned_files.intersection(source_identity(s) for s in config["sources"])
+    if overlap:
+        raise ValueError(f"Mass-plus-flavor tuning and frozen evaluation share NanoAOD files: {sorted(overlap)}")
 
 
 def tune(sources):
@@ -95,6 +136,11 @@ def build(sources, predictors, strength, out, limit):
             record = dict(key=event["key"], channel=event["channel"], process=source["process"],
                           genWeight=event["genWeight"], njets=len(event["jets"]), n_btags=event["n_btags"],
                           ht=sum(j[0] for j in event["jets"]), two_top_feasible=possible, scores=scores)
+            record["mass_flavor_fold"] = tuning_fold(event)
+            record["used_for_mass_flavor_tuning"] = bool(
+                source["process"] == "fourtop" and len(event["jets"]) >= 8 and event.get("tops")
+                and record["mass_flavor_fold"] == "tune"
+            )
             out.write(json.dumps(record, allow_nan=False)+"\n")
             group = f"{source['process']}/{event['channel']}"
             counts[group] += 1
@@ -112,6 +158,7 @@ def main():
     parser.add_argument("checkpoint_manifest", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--limit-per-source", type=int)
+    parser.add_argument("--tuning-receipt", type=Path, help="Record original NanoAOD files and the chosen coefficient.")
     args = parser.parse_args()
     if args.limit_per_source is not None and args.limit_per_source < 1:
         parser.error("The per-source limit must be positive")
@@ -122,9 +169,16 @@ def main():
     torch.set_num_threads(1)
     tick = perf_counter()
     strength, tuning = tune(sources)
+    receipt = tuning_receipt(sources, strength) if args.tuning_receipt is not None else None
+    if args.tuning_receipt is not None and args.tuning_receipt.exists():
+        raise FileExistsError(args.tuning_receipt)
     predictors = load_models(manifest)
     with torch.inference_mode(), rt.new_output(args.output) as out:
         statistics = build(sources, predictors, strength, out, args.limit_per_source)
+    if receipt is not None:
+        with rt.new_output(args.tuning_receipt) as out:
+            json.dump(receipt, out, indent=2, allow_nan=False)
+            out.write("\n")
     print(json.dumps(dict(elapsed_seconds=round(perf_counter()-tick, 2), coefficient=strength,
                           tuning=tuning, **statistics), allow_nan=False))
 

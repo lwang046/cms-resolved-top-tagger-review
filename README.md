@@ -32,3 +32,11 @@ Use Python 3.11–3.13. Run from the repository root.
 The first check makes an invented NanoAOD-like ROOT file and exercises preparation, training, prediction and benchmarking. Outputs are written under the ignored .work directory. The second check exercises tie handling, tag transitions, sparse denominators, signed-weight cancellation and paired counting using synthetic inputs. These checks establish software behavior.
 
 The actual MC workflows require a study manifest with dataset identities, independent file windows and checkpoint paths. This public snapshot contains source code and synthetic tests. An authorized collaborator can supply the separate aggregate report and file-window manifest for reviewing the real-MC results.
+
+For a new frozen holdout, run [event_features.py](src/next-stage-nanoaod/event_features.py) with the option --tuning-receipt and a path for the exported receipt. Each prepared four-top input must identify its original NanoAOD file with a source URI or CMS logical file name. Copy the receipt into the holdout manifest as mass_flavor_tuning. The holdout checks that its coefficient matches and that the tuning and evaluation files are disjoint. Feature records carry mass_flavor_fold and used_for_mass_flavor_tuning so downstream validation can select the independent events explicitly.
+
+The train command accepts --decoded-validation-tau to report exact validation recovery at a fixed decoder penalty alongside the epoch selection metric. It uses validation events with a channel label and enough confirmed tops. The diagnostic records its denominators and does not change the checkpoint selection rule.
+
+Run the optional dense synthetic timing check from the repository root.
+
+    PYTHONPATH=src .venv/bin/python tests/profile_decoding.py

@@ -5,6 +5,8 @@ import numpy as np
 
 import frozen_holdout as holdout
 import resolved_top as rt
+from compare import calibration_threshold
+from event_features import TUNING_SPLIT_VERSION, verify_tuning_independence
 
 
 def check_packings():
@@ -22,6 +24,33 @@ def check_packings():
                     assert (len(actual) >= required) == (tau < crossing)
     assert holdout.choose_tau([1., 2., 3., 3.], 10, .1)["passed"] == 0
     assert holdout.choose_tau([1.], 20, .1)["passed"] == 1
+    values = [float(score) for score in range(100)]
+    events = [({(0, 1, 2): score}, None, 1., 3) for score in values]
+    profiles = [(None,) * 4 + (rt.capped_packings([(score, (0, 1, 2))], 2),) for score in values]
+    cut = holdout.choose_tau(values, 100, .29)
+    assert cut["passed"] == 29
+    assert cut["tau"] == rt.calibrate_tau({"background": events}, .29, 1, max_tags=2)
+    assert cut["tau"] == calibration_threshold(profiles, 1, .29)
+
+
+def check_provenance():
+    receipt = dict(coefficient=4., split_version=TUNING_SPLIT_VERSION,
+                   sources=[dict(source="/store/mc/example-tune.root")])
+    config = dict(mass_flavor_tuning=receipt, mass_flavor_coefficient=4.,
+                  sources=[dict(source="root://other.example//store/mc/example-test.root")])
+    verify_tuning_independence(config)
+    for changes, expected in (
+        (dict(sources=[dict(source="root://another.example//store/mc/example-tune.root")]), "share"),
+        (dict(sources=[dict(source="/scratch/alias.root", lfn="/store/mc/example-tune.root")]), "share"),
+        (dict(mass_flavor_tuning=None), "requires"),
+        (dict(mass_flavor_coefficient=2.), "differs"),
+    ):
+        try:
+            verify_tuning_independence(dict(config, **changes))
+        except ValueError as error:
+            assert expected in str(error)
+        else:
+            raise AssertionError("Bad tuning provenance was accepted")
 
 
 def check_reporting():
@@ -43,5 +72,6 @@ def check_reporting():
 
 if __name__ == "__main__":
     check_packings()
+    check_provenance()
     check_reporting()
     print("Passed synthetic frozen holdout checks")

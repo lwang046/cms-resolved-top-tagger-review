@@ -144,6 +144,13 @@ cli("prepare", RUN/"fixture.root", physics_events, "--sample", "toy", "--b-branc
     "--c-branch", "Jet_C", "--mc", "--physics-features")
 physics_rows = list(rt.records(physics_events))
 assert physics_rows[0]["jet_extras"][-1][-1] == -1.
+labelled = RUN / "physics-epochs.jsonl"
+with labelled.open("x") as out:
+    for event in physics_rows:
+        print(json.dumps(dict(event, channel="single-lepton")), file=out)
+expected_matchable = sum(rt.partition(event["key"]) == "validation" and len(event["tops"]) >= 2
+                         for event in physics_rows)
+assert expected_matchable > 0
 for architecture in rt.PHYSICS_ARCHITECTURES:
     physics_model = rt.make_model(architecture, True).eval()
     event = physics_rows[2]
@@ -164,9 +171,13 @@ for architecture in rt.PHYSICS_ARCHITECTURES:
     assert len(scores_a) == 3 * math.comb(len(event["jets"]), 3)
     assert all(len(physics_model(inputs[:n])[1]) == 0 for n in range(3))
     checkpoint = RUN / f"physics-{architecture}.pt"
-    cli("train", physics_events, checkpoint, "--epochs", 1, "--architecture", architecture)
+    cli("train", labelled, checkpoint, "--epochs", 1, "--architecture", architecture,
+        "--decoded-validation-tau", "-100")
     saved = torch.load(checkpoint, weights_only=True)
     assert saved["architecture"] == architecture and saved["validation_operating_point"]["fake_rate"] <= .02
+    assert saved["decoded_validation_tau"] == -100.
+    assert saved["decoded_validation"]["single-lepton"]["total"] == expected_matchable
+    assert saved["decoded_validation"]["os-dilepton"]["rate"] is None
     cli("predict", physics_events, checkpoint, RUN / f"predicted-{architecture}.jsonl", "--all-assignments")
     prediction = list(rt.records(RUN / f"predicted-{architecture}.jsonl"))[2]
     with torch.inference_mode():

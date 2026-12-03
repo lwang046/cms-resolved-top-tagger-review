@@ -5,7 +5,6 @@ from contextlib import redirect_stdout
 import hashlib
 from itertools import combinations
 import json
-import math
 from pathlib import Path
 import sys
 
@@ -15,6 +14,7 @@ import torch
 
 from census import region
 import resolved_top as rt
+from resolved_top import tag_transition
 
 
 def mass_scores(event):
@@ -38,24 +38,9 @@ def mass_scores(event):
             for (b, j, k), v in zip(roles, values.tolist(), strict=True)}
 
 
-def tag_transition(packings, required):
-    if required not in packings:
-        return None
-    crossing = max(
-        min((gain - packings[fail][0]) / (count - fail) for fail in range(required))
-        for count, (gain, _) in packings.items() if count >= required
-    )
-    threshold = float(crossing)
-    return math.nextafter(threshold, math.inf) if threshold < crossing else threshold
-
-
 def calibration_threshold(rows, required, target):
     thresholds = [tag_transition(row[4], required) for row in rows]
-    possible = sorted((t for t in thresholds if t is not None), reverse=True)
-    if not possible:
-        return None
-    allowance = math.floor(target * len(rows))
-    return possible[allowance] if allowance < len(possible) else math.nextafter(possible[-1], -math.inf)
+    return rt.select_background_cut([t for t in thresholds if t is not None], len(rows), target)
 
 
 def group_key(event):
