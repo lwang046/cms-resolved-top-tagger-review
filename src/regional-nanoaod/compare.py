@@ -137,6 +137,7 @@ def compare_region(rows, target, min_calibration):
 
 def load_models(manifest):
     predictors = {"mass": mass_scores}
+    expected_training = manifest.get("provenance", {}).get("training_input_sha256")
     for name, metadata in manifest["models"].items():
         path = Path(metadata["persistent_checkpoint"])
         if rt.file_sha256(path) != metadata["sha256"]:
@@ -144,6 +145,12 @@ def load_models(manifest):
         saved = torch.load(path, map_location="cpu", weights_only=True)
         if saved["flavors"] != manifest["features"]:
             raise ValueError(f"Flavor branches differ for {name}")
+        expected_architecture = metadata.get("architecture", name if name in rt.PHYSICS_ARCHITECTURES else None)
+        if expected_architecture is not None and saved.get("architecture", "legacy") != expected_architecture:
+            raise ValueError(f"Checkpoint architecture differs for {name}")
+        if expected_training is not None and (saved.get("train_input_sha256") != expected_training
+                                              or saved.get("split_version") != rt.SPLIT_VERSION):
+            raise ValueError(f"Checkpoint training provenance differs for {name}")
         model = rt.model_from_checkpoint(saved)
         predictors[name] = lambda event, model=model: rt.assignment_scores(model, event)
     return predictors

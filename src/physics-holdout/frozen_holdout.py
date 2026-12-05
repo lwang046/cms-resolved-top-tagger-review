@@ -14,7 +14,7 @@ import uproot
 
 from census import region
 from compare import canonical, load_models, mass_scores, tag_transition
-from event_features import b_terms, mass_flavor_scores, verify_tuning_independence
+from event_features import b_terms, mass_flavor_scores, source_identity, verify_tuning_independence
 import resolved_top as rt
 
 
@@ -24,7 +24,7 @@ GEN = ("pdgId", "genPartIdxMother", "eta", "phi", "statusFlags")
 REQ = (1, 2)
 
 
-def selected_events(source, channels, config):
+def selected_events(source, channels, config, include_truth_details=False):
     """Read a file once and yield the same preselection used in the census."""
     b, c = config["features"]
     signal = source["process"] == "fourtop"
@@ -71,6 +71,8 @@ def selected_events(source, channels, config):
                                  jet_extras=np.where(np.isfinite(extra) & (extra >= 0) & (extra <= 1), extra, -1))
                     labels = rt.labels_from_gen({k: parts[f"GenPart_{k}"] for k in GEN}, jet_input) if signal else None
                     confirmed = canonical(labels["tops"]) if labels is not None else set()
+                    if include_truth_details:
+                        event["truth"] = labels
                     yield channel, region(len(jet_list), nbtags), event, confirmed
     if read != source["stop"] - source["start"]:
         raise ValueError("Incomplete frozen file window")
@@ -96,10 +98,31 @@ def choose_tau(transitions, n_events, target):
 
 def completed_selection(source, counters, census_rows, channels):
     for channel in channels:
-        expected = {key: val["selected"] for key, val in census_rows[source["source"]]["regions"][channel].items()
+        expected = {key: val["selected"] for key, val in census_rows[file_window(source)]["regions"][channel].items()
                     if val["selected"]}
         if counters[channel] != expected:
             raise ValueError(f"Benchmark/census disagreement for {source['process']}/{channel}")
+
+
+def file_window(source):
+    return source_identity(source), source["start"], source["stop"]
+
+
+def verify_file_windows(config, training_sources):
+    windows = defaultdict(list)
+    nominal = set(config["nominal_background"].values())
+    for source in config["sources"]:
+        if source["fold"] == "calibration" and source["process"] not in nominal:
+            raise ValueError("Calibration folds must use nominal background")
+    for source in (*training_sources, *config["sources"]):
+        identity, start, stop = file_window(source)
+        if not 0 <= start < stop:
+            raise ValueError(f"Invalid entry window for {identity}")
+        windows[identity].append((start, stop))
+    for identity, spans in windows.items():
+        ordered = sorted(spans)
+        if any(stop > start for (_, stop), (start, _) in zip(ordered, ordered[1:])):
+            raise ValueError(f"Overlapping entry windows for {identity}")
 
 
 def intervals(values, weights):
@@ -137,17 +160,18 @@ def summary(rows, required, signal):
             confirmed = np.array([row[3][name][1] >= required for row in rows], dtype=bool)
             if np.any(confirmed & ~matchable):
                 raise ValueError("A recovered event is absent from the matchable set")
+            passed = np.array([row[3][name][0] >= required for row in rows], dtype=bool)
             outcomes[name] = {"confirmed": (confirmed[matchable], weights[matchable]),
-                              "inclusive_confirmed": (confirmed, weights)}
+                              "inclusive_confirmed": (confirmed, weights), "inclusive_pass": (passed, weights)}
         else:
             passed = np.array([row[3][name][0] >= required for row in rows], dtype=bool)
             outcomes[name] = {"pass": (passed, weights)}
     result = {}
     for name, measures in outcomes.items():
         result[name] = {metric: intervals(vals, ws) for metric, (vals, ws) in measures.items()}
-        if name != "mass_flavor":
-            result[name]["paired_to_mass_flavor"] = {
-                metric: paired(outcomes["mass_flavor"][metric][0], vals) for metric, (vals, _) in measures.items()
+        for baseline in names[:names.index(name)]:
+            result[name][f"paired_to_{baseline}"] = {
+                metric: paired(outcomes[baseline][metric][0], vals) for metric, (vals, _) in measures.items()
             }
     return result
 
@@ -167,10 +191,19 @@ def region_report(rows, required, signal):
 def run(work):
     config = json.loads((work / "manifest.json").read_text())
     verify_tuning_independence(config)
-    census_rows = {row["source"]["source"]: row for row in rt.records(work / "census.jsonl")}
-    if any(census_rows[source["source"]]["source"] != source for source in config["sources"]):
+    calibration_denominator = config.get("calibration_denominator", "inclusive")
+    if calibration_denominator not in ("inclusive", "feasible"):
+        raise ValueError("Choose inclusive or feasible calibration")
+    training_root = Path(config["training_root"])
+    training_cutflows = json.loads((training_root / "training-cutflows.json").read_text())
+    verify_file_windows(config, [row["source"] for row in training_cutflows])
+    census_data = list(rt.records(work / "census.jsonl"))
+    census_rows = {file_window(row["source"]): row for row in census_data}
+    expected = {file_window(source): source for source in config["sources"]}
+    if (len(census_rows) != len(census_data) or expected != {key: row["source"] for key, row in census_rows.items()}
+            or any(row["processed"] != key[2] - key[1] for key, row in census_rows.items())):
         raise ValueError("Census did not use the frozen file manifest")
-    training = Path(config["training_root"]) / "training.jsonl"
+    training = training_root / "training.jsonl"
     if rt.file_sha256(training) != config["provenance"]["training_input_sha256"]:
         raise ValueError("Training-event file checksum differs")
     seen = {tuple(row["key"]) for row in rt.records(training)}
@@ -213,7 +246,11 @@ def run(work):
         if fold == "calibration":
             cuts = {channel: {str(required): {} for required in REQ} for channel in config["nominal_background"]}
             for (channel, required, name), values in transitions.items():
-                cuts[channel][str(required)][name] = choose_tau(values, cal_counts[channel], config["target"])
+                total = cal_counts[channel] if calibration_denominator == "inclusive" else len(values)
+                cut = choose_tau(values, total, config["target"])
+                if calibration_denominator == "feasible":
+                    cut.update(total_inclusive=cal_counts[channel], rate_inclusive=cut["passed"] / cal_counts[channel])
+                cuts[channel][str(required)][name] = cut
             expected_models = {"mass_flavor", *rt.PHYSICS_ARCHITECTURES}
             if any(set(group) != expected_models for channel in cuts.values() for group in channel.values()):
                 raise ValueError("Calibration is missing a requested model or tag count")

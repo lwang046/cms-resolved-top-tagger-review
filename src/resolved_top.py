@@ -147,10 +147,12 @@ class PhysicsTagger(nn.Module):
     direct = True
     jet_branches = PHYSICS_BRANCHES
 
-    def __init__(self, context):
+    def __init__(self, context, mass_prior_cap=None, attention_scope="full"):
         super().__init__()
         width, heads = 48, 4
         self.context = context
+        self.mass_prior_cap = mass_prior_cap
+        self.attention_scope = attention_scope
         self.jet_embedding = mlp(9, width, width)
         if context:
             self.attention_bias = mlp(3, 24, heads)
@@ -189,6 +191,9 @@ class PhysicsTagger(nn.Module):
         if self.context:
             bias = self.attention_bias(torch.stack((dr, angle.cos(), (pair_mass / 80).log1p()), dim=-1))
             bias = bias.permute(2, 0, 1).contiguous()
+            if self.attention_scope == "diagonal":
+                off_diagonal = ids[:, None] != ids[None, :]
+                bias = bias.masked_fill(off_diagonal, -torch.inf)
             for block in self.attention:
                 h = block(h, bias)
             h = self.context_norm(h)
@@ -205,7 +210,11 @@ class PhysicsTagger(nn.Module):
         top_residual = (invariant_mass(top) - 172.5) / 25
         share = torch.minimum(pt[j], pt[k]) / (pt[j] + pt[k])
         pnet_b = jets[b, 4].clamp(0, 1)
-        prior = 4 * pnet_b - w_residual.square() - top_residual.square()
+        w_prior, top_prior = w_residual, top_residual
+        if self.mass_prior_cap is not None:
+            cap = self.mass_prior_cap
+            w_prior, top_prior = w_prior.clamp(-cap, cap), top_prior.clamp(-cap, cap)
+        prior = 4 * pnet_b - w_prior.square() - top_prior.square()
         kin = torch.stack((
             w_residual.clamp(-8, 8), top_residual.clamp(-8, 8),
             (top_pt / 100).log1p(), (w_pt / 80).log1p(), dr_bw.clamp_max(8), dr[j, k],
@@ -223,16 +232,23 @@ class PhysicsTagger(nn.Module):
         return triples, scores, pairs, jets.new_empty(0)
 
 
-def make_model(architecture, direct):
+def make_model(architecture, direct, mass_prior_cap=None, attention_scope="full"):
+    if mass_prior_cap is not None and (architecture not in PHYSICS_ARCHITECTURES
+                                       or not math.isfinite(mass_prior_cap) or mass_prior_cap <= 0):
+        raise ValueError("A finite positive mass prior cap requires a physics architecture")
+    if attention_scope != "full" and (attention_scope != "diagonal" or architecture != "residual"):
+        raise ValueError("Diagonal attention requires the residual architecture")
     if architecture == "legacy":
         return Tagger(direct=direct)
     if architecture in PHYSICS_ARCHITECTURES:
-        return PhysicsTagger(context=architecture == "residual")
+        return PhysicsTagger(context=architecture == "residual", mass_prior_cap=mass_prior_cap,
+                             attention_scope=attention_scope)
     raise ValueError(f"Unknown tagger architecture {architecture!r}")
 
 
 def model_from_checkpoint(saved):
-    model = make_model(saved.get("architecture", "legacy"), saved["direct"])
+    model = make_model(saved.get("architecture", "legacy"), saved["direct"], saved.get("mass_prior_cap"),
+                       saved.get("attention_scope", "full"))
     model.load_state_dict(saved["state"])
     return model.eval()
 
@@ -434,7 +450,7 @@ def decode(triples, scores, tau, max_tags=None):
     return tuple(sorted(chosen))
 
 
-def labels_from_gen(gen, jets):
+def labels_from_gen(gen, jets, *, confirmed_partons=None):
     """Per-top decay matching with ambiguity masking rather than whole-event veto."""
     pdg = np.asarray(gen["pdgId"])
     mother = np.asarray(gen["genPartIdxMother"])
@@ -606,7 +622,11 @@ def labels_from_gen(gen, jets):
                     if j1 != j2:
                         masked_pairs.add(tuple(sorted((j1, j2))))
         if is_b and mb is not None and m1 is not None and m2 is not None and len({mb, m1, m2}) == 3:
-            tops.append([mb, *sorted((m1, m2))])
+            assignment = [mb, *sorted((m1, m2))]
+            tops.append(assignment)
+            if confirmed_partons is not None:
+                w_partons = (q1, q2) if m1 < m2 else (q2, q1)
+                confirmed_partons.append((assignment, (b, *w_partons)))
         elif top_amb or not is_b:
             if top_amb and all(parton_hits[p] for p in (b, q1, q2)):
                 n_ambiguous_tops += 1
@@ -789,6 +809,7 @@ def prepare(source: str, output: Path, sample: str = typer.Option(...),
                                 event["unresolved_global"] = truth["unresolved_global"]
                     out.write(json.dumps(event, allow_nan=False)+"\n")
     print(json.dumps(counts))
+    return counts
 
 
 def partition(key):
@@ -845,7 +866,7 @@ def hard_candidate_loss(scores, triples, positive, valid):
     return loss
 
 
-def event_losses(model, ev, auxiliary, validation_scores=None):
+def event_losses(model, ev, auxiliary, validation_scores=None, hard_loss_scale=1.):
     jets = model_jets(model, ev)
     triples, scores, pairs, w_scores = model(jets)
     indices = ev["indices"]
@@ -859,8 +880,8 @@ def event_losses(model, ev, auxiliary, validation_scores=None):
         [t in truth or (t not in masked and not unresolved_assignment(t, unresolved_jets, unresolved_global))
          for t in cand_triples], dtype=torch.bool, device=scores.device)
     loss = balanced_loss(scores, positive, valid)
-    if isinstance(model, PhysicsTagger):
-        loss = loss + hard_candidate_loss(scores, triples, positive, valid)
+    if hard_loss_scale and isinstance(model, PhysicsTagger):
+        loss = loss + hard_loss_scale * hard_candidate_loss(scores, triples, positive, valid)
     if validation_scores is not None:
         validation_scores.append((scores[positive].cpu().numpy(), scores[valid & ~positive].cpu().numpy()))
     pair_loss = scores.new_zeros(())
@@ -910,6 +931,49 @@ def decoded_validation_recovery(model, events, tau):
                      rate=passed[ch] / totals[ch] if totals[ch] else None) for ch in CHANNEL_TAGS}
 
 
+def event_packings(model, event):
+    scores = assignment_scores(model, event)
+    return capped_packings(unique_candidates(scores.keys(), scores.values()), CHANNEL_CAPS[event["channel"]])
+
+
+def event_confirmation(event):
+    return {(b, *sorted((j, k))) for b, j, k in event.get("tops", ())}
+
+
+def decoded_validation_working_points(model, background, signal, target):
+    """Calibrate on feasible nominal background and select on file-disjoint four-top events."""
+    result = {}
+    for channel, required in CHANNEL_TAGS.items():
+        selected = [row for row in background if row["channel"] == channel]
+        crossovers = []
+        for row in selected:
+            if len(row["jets"]) < 3 * required:
+                continue
+            threshold = tag_transition(event_packings(model, row), required)
+            if threshold is None:
+                raise ValueError("A feasible background event has no complete disjoint packing")
+            crossovers.append(threshold)
+        tau = select_background_cut(crossovers, len(crossovers), target)
+        if tau is None:
+            raise ValueError(f"No feasible calibration events for {channel}")
+        passed_background = sum(value > tau for value in crossovers)
+        recovery = []
+        for row in signal:
+            if row["channel"] != channel:
+                continue
+            truth = event_confirmation(row)
+            if len(truth) >= required:
+                chosen = pick_capped_assignment(event_packings(model, row), tau)
+                recovery.append(len(truth.intersection(chosen)) >= required)
+        if not recovery:
+            raise ValueError(f"No matchable checkpoint-selection signal for {channel}")
+        result[channel] = dict(tau=tau, target=target, required=required, feasible_background=rate(
+            [value > tau for value in crossovers]), inclusive_background=dict(
+            passed=passed_background, total=len(selected), rate=passed_background / len(selected)),
+            recovery=rate(recovery))
+    return result
+
+
 @app.command()
 def train(events: Path, checkpoint: Path, epochs: int = typer.Option(5, min=1),
           direct: bool = False, aux: float = typer.Option(.1, min=0),
@@ -917,12 +981,24 @@ def train(events: Path, checkpoint: Path, epochs: int = typer.Option(5, min=1),
           architecture: Annotated[str, typer.Option(help="legacy, candidate, or residual.")] = "legacy",
           decoded_validation_tau: Annotated[float | None, typer.Option(
               help="Log decoded validation recovery every epoch at this fixed penalty."
-          )] = None):
-    """Train a resolved tagger. Physics architectures select at a 2% validation candidate fake rate."""
+          )] = None,
+          hard_loss_scale: Annotated[float, typer.Option(min=0, help="Scale the physics hard-negative objective.")] = 1.,
+          mass_prior_cap: Annotated[float | None, typer.Option(help="Clip the standardized mass pulls in the prior.")] = None,
+          decoded_calibration: Annotated[Path | None, typer.Option(help="File-disjoint nominal background JSONL.")] = None,
+          decoded_signal: Annotated[Path | None, typer.Option(help="File-disjoint checkpoint-selection signal JSONL.")] = None,
+          decoded_background_target: Annotated[float, typer.Option(min=0, max=1)] = .10,
+          attention_scope: Annotated[str, typer.Option(help="Full attention or a diagonal residual control.")] = "full"):
+    """Train a resolved tagger with optional decoded event-level checkpoint selection."""
     if checkpoint.exists():
         raise FileExistsError(checkpoint)
     if decoded_validation_tau is not None and not math.isfinite(decoded_validation_tau):
         raise ValueError("Decoded validation penalty must be finite")
+    if not math.isfinite(hard_loss_scale) or hard_loss_scale < 0:
+        raise ValueError("Hard-negative scale must be finite and nonnegative")
+    if (decoded_calibration is None) != (decoded_signal is None):
+        raise ValueError("Provide both decoded selection input files")
+    if not 0 <= decoded_background_target <= 1:
+        raise ValueError("The decoded background target must be in [0, 1]")
     torch.manual_seed(seed)
     rng = random.Random(seed)
     if architecture not in ("legacy", *PHYSICS_ARCHITECTURES):
@@ -957,7 +1033,21 @@ def train(events: Path, checkpoint: Path, epochs: int = typer.Option(5, min=1),
     print("Eligible events", {k: len(v) for k,v in splits.items()}, "excluded", masked)
     if not splits["train"] or not splits["validation"]:
         raise ValueError("Need labeled events with >=3 jets in both train and validation splits")
-    model = make_model(architecture, direct)
+    decoded_groups = []
+    decoded_digests = {}
+    for role, path in (("calibration", decoded_calibration), ("signal", decoded_signal)):
+        if path is None:
+            continue
+        decoded_groups.append(list(records(path)))
+        decoded_digests[role] = file_sha256(path)
+        for row in decoded_groups[-1]:
+            key = tuple(row["key"])
+            if key in seen:
+                raise ValueError(f"Overlapping decoded checkpoint-selection event {key}")
+            seen.add(key)
+            if row.get("channel") not in CHANNEL_TAGS or row["flavors"] != flavors:
+                raise ValueError("Decoded checkpoint selection needs channel labels and matching flavor inputs")
+    model = make_model(architecture, direct, mass_prior_cap, attention_scope)
     opt = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=.01)
     best = (math.inf, math.inf)
     best_checkpoint = None
@@ -968,18 +1058,21 @@ def train(events: Path, checkpoint: Path, epochs: int = typer.Option(5, min=1),
             group = splits["train"][start:start+batch]
             opt.zero_grad()
             for ev in group:
-                top_loss, pair_loss = event_losses(model, ev, effective_aux)
+                top_loss, pair_loss = event_losses(model, ev, effective_aux, hard_loss_scale=hard_loss_scale)
                 ((top_loss + effective_aux * pair_loss) / len(group)).backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
             opt.step()
         model.eval()
         validation_scores = [] if physics else None
         with torch.no_grad():
-            losses = [event_losses(model, ev, effective_aux, validation_scores) for ev in splits["validation"]]
+            losses = [event_losses(model, ev, effective_aux, validation_scores, hard_loss_scale)
+                      for ev in splits["validation"]]
             val_top, val_pair = map(float, torch.stack([torch.stack(loss) for loss in losses]).mean(0))
             val_total = val_top + effective_aux * val_pair
             decoded = (decoded_validation_recovery(model, splits["validation"], decoded_validation_tau)
                        if decoded_validation_tau is not None else None)
+            decoded_points = (decoded_validation_working_points(model, *decoded_groups, decoded_background_target)
+                              if decoded_groups else None)
         operating_point = None
         if validation_scores is not None:
             positive, negative = (np.concatenate(items) for items in zip(*validation_scores, strict=True))
@@ -994,6 +1087,10 @@ def train(events: Path, checkpoint: Path, epochs: int = typer.Option(5, min=1),
                 positives=len(positive), negatives=len(negative),
             )
         rank = (-operating_point["signal_efficiency"], val_top) if operating_point else (0., val_top)
+        if decoded_points is not None:
+            mean_recovery = sum(point["recovery"]["rate"] for point in decoded_points.values()) / len(decoded_points)
+            rank = (-mean_recovery, val_top)
+            print(f"Epoch {epoch+1}, decoded_checkpoint_selection {decoded_points}", flush=True)
         print(f"Epoch {epoch+1}, val_top {val_top:.5f}, val_pair {val_pair:.5f}, val_total {val_total:.5f}",
               "" if operating_point is None else f"val_at_2pct {operating_point}", flush=True)
         if decoded is not None:
@@ -1007,7 +1104,14 @@ def train(events: Path, checkpoint: Path, epochs: int = typer.Option(5, min=1),
                 split_version=SPLIT_VERSION, split_counts={k: len(v) for k, v in splits.items()},
                 param_count=sum(p.numel() for p in model.parameters()),
                 validation_operating_point=operating_point,
+                hard_loss_scale=hard_loss_scale, mass_prior_cap=mass_prior_cap,
+                attention_scope=attention_scope,
+                checkpoint_selection="decoded_recovery" if decoded_points is not None else (
+                    "candidate_efficiency" if operating_point else "validation_loss"),
             )
+            if decoded_points is not None:
+                best_checkpoint.update(decoded_working_points=decoded_points, decoded_input_sha256=decoded_digests,
+                                       decoded_mean_recovery=mean_recovery)
             if decoded is not None:
                 best_checkpoint.update(decoded_validation_tau=decoded_validation_tau, decoded_validation=decoded)
             best = rank

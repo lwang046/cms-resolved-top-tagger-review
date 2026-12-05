@@ -1,4 +1,5 @@
 """Validate frozen holdout aggregates before publishing the summary."""
+from collections import Counter, defaultdict
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -25,22 +26,42 @@ def paired_cell(stats):
 def verify(data, manifest, cuts):
     if data["manifest"] != manifest or data["calibration"] != cuts:
         raise ValueError("Report does not use the frozen manifest and threshold file")
-    sources = {(row["source"]["process"], row["source"]["fold"]): row for row in data["census"]}
-    if len(sources) != len(data["census"]) or set(sources) != {(s["process"], s["fold"]) for s in manifest["sources"]}:
+    expected = Counter(json.dumps(s, sort_keys=True) for s in manifest["sources"])
+    observed = Counter(json.dumps(row["source"], sort_keys=True) for row in data["census"])
+    if observed != expected or any(n != 1 for n in expected.values()):
         raise ValueError("Report has the wrong census sources")
+    sources = defaultdict(list)
+    for row in data["census"]:
+        source = row["source"]
+        if row["processed"] != source["stop"] - source["start"]:
+            raise ValueError("Census contains an incomplete file window")
+        sources[source["process"], source["fold"]].append(row)
     for channel, groups in data["results"].items():
         nominal = manifest["nominal_background"][channel]
         for required, by_process in groups.items():
             for cut in cuts[channel][required].values():
-                expected = sources[nominal, "calibration"]["cutflow"][channel]["after_btags"]
-                if cut["rate"] > manifest["target"] or cut["total"] != expected:
+                cal_sources = sources[nominal, "calibration"]
+                inclusive = sum(row["cutflow"][channel]["after_btags"] for row in cal_sources)
+                if not inclusive:
+                    raise ValueError("No selected nominal calibration background")
+                expected = inclusive
+                if manifest.get("calibration_denominator") == "feasible":
+                    if int(required) == 2:
+                        expected -= sum(stats["selected"] for row in cal_sources for cell, stats
+                                        in row["regions"][channel].items() if cell.startswith("4to5/"))
+                    if cut["total_inclusive"] != inclusive or cut["rate_inclusive"] != cut["passed"] / inclusive:
+                        raise ValueError("Inclusive calibration rate differs from the census")
+                if (not expected or cut["total"] != expected or cut["rate"] != cut["passed"] / expected
+                        or cut["rate"] > manifest["target"]):
                     raise ValueError("Calibration differs from its target or census")
             for process, regions in by_process.items():
                 fold = "stress" if process == "tt_enriched_os" else "test"
-                cells = sources[process, fold]["regions"][channel]
                 metric = "inclusive_confirmed" if process == "fourtop" else "pass"
-                counters = {cell: v["selected"] for cell, v in cells.items()
-                            if fold == "test" or cell.startswith(("8to9/", "ge10/"))}
+                counters = Counter()
+                for row in sources[process, fold]:
+                    for cell, stats in row["regions"][channel].items():
+                        if fold == "test" or cell.startswith(("8to9/", "ge10/")):
+                            counters[cell] += stats["selected"]
                 totals = {**counters, "all": sum(counters.values()),
                           "ge8": sum(v for k, v in counters.items() if k.startswith(("8to9/", "ge10/"))),
                           "ge10": sum(v for k, v in counters.items() if k.startswith("ge10/"))}
@@ -50,13 +71,19 @@ def verify(data, manifest, cuts):
                     for name, stats in evaluations.items():
                         if stats[metric]["total"] != totals[region]:
                             raise ValueError("Evaluation denominator disagrees with census")
+                        if "inclusive_pass" in stats and stats["inclusive_pass"]["total"] != totals[region]:
+                            raise ValueError("Inclusive tag-pass denominator disagrees with census")
                         if name == "mass_flavor":
                             continue
-                        for m, diff in stats["paired_to_mass_flavor"].items():
-                            tested, baseline = stats[m], evaluations["mass_flavor"][m]
-                            if (tested["total"] != baseline["total"] or tested["total"] != diff["total"]
-                                    or tested["passed"] - baseline["passed"] != diff["gains"] - diff["losses"]):
-                                raise ValueError("Paired comparison disagrees with the marginal counts")
+                        pairings = {"mass_flavor": stats["paired_to_mass_flavor"]}
+                        if "paired_to_candidate" in stats:
+                            pairings["candidate"] = stats["paired_to_candidate"]
+                        for baseline_name, measures in pairings.items():
+                            for m, diff in measures.items():
+                                tested, baseline = stats[m], evaluations[baseline_name][m]
+                                if (tested["total"] != baseline["total"] or tested["total"] != diff["total"]
+                                        or tested["passed"] - baseline["passed"] != diff["gains"] - diff["losses"]):
+                                    raise ValueError("Paired comparison disagrees with the marginal counts")
 
 
 def render(data):
@@ -78,9 +105,11 @@ def render(data):
         source = row["source"]
         lines.append(f"| {source['process']} | {source['fold']} | {row['processed']:,} | "
                      + " | ".join(f"{n:,}" for n in (*selected, *high)) + " |")
+    denominator = ("among events that can form the requested number of disjoint tags"
+                   if manifest.get("calibration_denominator") == "feasible" else "among all selected events")
     lines.extend(["", "## Nominal calibration and held-out recovery", "",
-                  "Thresholds were frozen on nominal top-pair calibration events at a target of at most "
-                  "10% event pass rate. Exact recovery is conditional on having enough confirmed "
+                  f"Thresholds were frozen on nominal top-pair events at a target of at most "
+                  f"{manifest['target']:.0%} event pass rate {denominator}. Exact recovery is conditional on having enough confirmed "
                   "hadronic tops. Paired intervals resample test events at the frozen thresholds.", "",
                   "| Channel | Required tops | Score | Calibration background | Test background | Exact recovery | Change vs mass + flavor, 95% interval |",
                   "| --- | ---: | --- | ---: | ---: | ---: | ---: |"])

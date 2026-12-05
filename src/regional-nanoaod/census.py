@@ -2,6 +2,7 @@
 import argparse
 from collections import defaultdict
 import json
+import math
 from pathlib import Path
 
 import awkward as ak
@@ -23,10 +24,23 @@ def census(source, b_branch, threshold, by_lepton_flavor=False):
     flavors = {channel: defaultdict(dict) for channel in CHANNEL_CAPS}
     names = [f"{j}/{b}" for j in ("4to5", "6to7", "8to9", "ge10") for b in ("2", "3", "ge4")]
     processed = 0
+    sumw_blocks, sumw2_blocks = [], []
+    file_gen_event_sumw = None
     with uproot.open(source["source"]) as root:
         tree = root["Events"]
+        if not 0 <= source["start"] < source["stop"] <= tree.num_entries:
+            raise ValueError("Census window is outside the Events tree")
+        if source.get("catalog_entries", tree.num_entries) != tree.num_entries:
+            raise ValueError("Census input entry count differs from the catalogue")
+        if "Runs" in root and "genEventSumw" in root["Runs"]:
+            file_gen_event_sumw = math.fsum(root["Runs"]["genEventSumw"].array(library="np"))
         for chunk in tree.iterate(fields, step_size=10000, entry_start=source["start"], entry_stop=source["stop"]):
             processed += len(chunk)
+            raw_weights = ak.to_numpy(chunk.genWeight).astype(np.float64)
+            if not np.isfinite(raw_weights).all():
+                raise ValueError("Nonfinite generator weights in the census input")
+            sumw_blocks.append(raw_weights.sum())
+            sumw2_blocks.append(np.square(raw_weights).sum())
             for channel, cutflow in counts.items():
                 lepton_mask, leptons = select_leptons(chunk, channel, analysis_pt=True, include_flavor=by_lepton_flavor)
                 events = chunk[lepton_mask]
@@ -70,7 +84,11 @@ def census(source, b_branch, threshold, by_lepton_flavor=False):
         if by_lepton_flavor:
             assert all(sum(x[name][0] for x in flavors[channel].values()) == total[0]
                        for name, total in regions[channel].items())
-    result = dict(source=source, processed=processed, cutflow=counts, regions={
+    if processed != source["stop"] - source["start"]:
+        raise ValueError("Incomplete census window")
+    result = dict(source=source, processed=processed, processed_sumw=math.fsum(sumw_blocks),
+                  processed_sumw2=math.fsum(sumw2_blocks), file_gen_event_sumw=file_gen_event_sumw,
+                  cutflow=counts, regions={
         channel: {name: moments(x) for name, x in rows.items()} for channel, rows in regions.items()
     })
     if by_lepton_flavor:
